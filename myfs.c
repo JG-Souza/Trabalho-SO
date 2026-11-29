@@ -13,6 +13,7 @@
 #define MYFS_MAGIC 0x4D594653u
 #define MYFS_VERSION 1u
 #define MYFS_ROOT_INODE 1u
+#define MYFS_BLOCKS_PER_BITMAP_SECTOR (DISK_SECTORDATASIZE * 8u)
 
 typedef struct {
     unsigned int magic;
@@ -51,7 +52,7 @@ static int superblockValid(Disk *d, const MyFSSuperblock *sb) {
     unsigned long long dataEnd = bitmapEnd + (unsigned long long)sb->dataBlocks
                                  * (sb->blockSize / DISK_SECTORDATASIZE);
     return inodeEnd == sb->bitmapStart && bitmapEnd == sb->dataStart &&
-           (unsigned long long)sb->bitmapSectors * DISK_SECTORDATASIZE * 8u
+           (unsigned long long)sb->bitmapSectors * MYFS_BLOCKS_PER_BITMAP_SECTOR
                >= sb->dataBlocks &&
            (unsigned long long)sb->inodeSectors * inodeNumInodesPerSector()
                <= UINT_MAX &&
@@ -94,6 +95,43 @@ static int superblockLoad(Disk *d, MyFSSuperblock *sb) {
     return 0;
 }
 
+typedef struct {
+    unsigned int lba;
+    unsigned int byteIndex;
+    unsigned char mask;
+    unsigned char data[DISK_SECTORDATASIZE];
+} MyFSBitmapSector;
+
+// O indice 0 representa o primeiro bloco de dados, no setor dataStart.
+static int bitmapReadBlock(Disk *d, unsigned int block, MyFSBitmapSector *sector) {
+    const MyFSSuperblock *sb = &mountedFS.superblock;
+    if (!d || d != mountedFS.disk || block >= sb->dataBlocks) return -1;
+
+    sector->lba = sb->bitmapStart + block / MYFS_BLOCKS_PER_BITMAP_SECTOR;
+    sector->byteIndex = (block / 8u) % DISK_SECTORDATASIZE;
+    sector->mask = 1u << (block % 8u);
+    return diskReadSector(d, sector->lba, sector->data);
+}
+
+// Retorna 1 para ocupado, 0 para livre e -1 em caso de erro.
+static inline int bitmapBlockIsUsed(Disk *d, unsigned int block) {
+    MyFSBitmapSector sector;
+    if (bitmapReadBlock(d, block, &sector) != 0) return -1;
+    return (sector.data[sector.byteIndex] & sector.mask) != 0;
+}
+
+// Grava apenas o bit do bloco, preservando os outros bits do setor.
+// Retorna 0 em caso de sucesso e -1 em caso de erro.
+static inline int bitmapSetBlockUsed(Disk *d, unsigned int block, int used) {
+    MyFSBitmapSector sector;
+    if (bitmapReadBlock(d, block, &sector) != 0) return -1;
+
+    unsigned char *byte = &sector.data[sector.byteIndex];
+    unsigned char updated = used ? *byte | sector.mask : *byte & ~sector.mask;
+    if (*byte == updated) return 0;
+    *byte = updated;
+    return diskWriteSector(d, sector.lba, sector.data);
+}
 
 //Funcao para verificacao se o sistema de arquivos está ocioso, ou seja,
 //se nao ha quisquer descritores de arquivos em uso atualmente. Retorna
@@ -115,7 +153,7 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
     unsigned long long totalSectors = diskGetNumSectors(d);
     unsigned int inodeStart = inodeAreaBeginSector();
     unsigned int sectorsPerBlock = blockSize / DISK_SECTORDATASIZE;
-    unsigned int blocksPerBitmapSector = DISK_SECTORDATASIZE * 8u;
+    unsigned int blocksPerBitmapSector = MYFS_BLOCKS_PER_BITMAP_SECTOR;
     if (totalSectors <= inodeStart || totalSectors - 1 > UINT_MAX)
         return -1;
 
@@ -189,7 +227,10 @@ int myFSxMount (Disk *d, int x) {
     if (x == 0) {
         if (!myFSIsIdle(d)) return 0;
 
-        // Os metadados sao gravados durante as operacoes que os alteram.
+        // A leitura reposiciona o disco virtual e descarrega a escrita em buffer.
+        unsigned char sector[DISK_SECTORDATASIZE];
+        if (diskReadSector(d, MYFS_SUPERBLOCK_SECTOR, sector) != 0) return 0;
+
         mountedFS = (MyFSMount){0};
         return 1;
     }
