@@ -28,6 +28,14 @@ typedef struct {
 
 #define MYFS_SB_FIELDS 9u
 
+// A VFS do simulador admite um unico sistema de arquivos raiz montado.
+typedef struct {
+    Disk *disk;
+    MyFSSuperblock superblock;
+} MyFSMount;
+
+static MyFSMount mountedFS;
+
 // Valida o layout antes de gravar ou aceitar metadados vindos do disco.
 static int superblockValid(Disk *d, const MyFSSuperblock *sb) {
     if (!d || !sb || sb->magic != MYFS_MAGIC ||
@@ -91,7 +99,8 @@ static int superblockLoad(Disk *d, MyFSSuperblock *sb) {
 //se nao ha quisquer descritores de arquivos em uso atualmente. Retorna
 //um positivo se ocioso ou, caso contrario, 0.
 int myFSIsIdle (Disk *d) {
-	return 0;
+    // A tabela de descritores vai complementar esta verificacao.
+    return d && d == mountedFS.disk;
 }
 
 //Funcao para formatacao de um disco com o novo sistema de arquivos
@@ -99,7 +108,8 @@ int myFSIsIdle (Disk *d) {
 //blocos disponiveis no disco, se formatado com sucesso. Caso contrario,
 //retorna -1.
 int myFSFormat (Disk *d, unsigned int blockSize) {
-    if (!d || blockSize == 0 || blockSize % DISK_SECTORDATASIZE != 0)
+    if (!d || d == mountedFS.disk || blockSize == 0 ||
+        blockSize % DISK_SECTORDATASIZE != 0)
         return -1;
 
     unsigned long long totalSectors = diskGetNumSectors(d);
@@ -176,7 +186,29 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
 //de gravacao devem ser persistidos no disco. Retorna um positivo se a
 //montagem ou desmontagem foi bem sucedida ou, caso contrario, 0.
 int myFSxMount (Disk *d, int x) {
-	return 0;
+    if (x == 0) {
+        if (!myFSIsIdle(d)) return 0;
+
+        // Os metadados sao gravados durante as operacoes que os alteram.
+        mountedFS = (MyFSMount){0};
+        return 1;
+    }
+
+    if (x != 1 || mountedFS.disk) return 0;
+
+    MyFSSuperblock sb;
+    if (superblockLoad(d, &sb) != 0) return 0;
+
+    Inode *root = inodeLoad(sb.rootInode, d);
+    if (!root) return 0;
+    int validRoot = inodeGetNumber(root) == sb.rootInode &&
+                    inodeGetFileType(root) == FILETYPE_DIR &&
+                    inodeGetRefCount(root) > 0;
+    free(root);
+    if (!validRoot) return 0;
+
+    mountedFS = (MyFSMount){.disk = d, .superblock = sb};
+    return 1;
 }
 
 //Funcao para abertura de um arquivo, a partir do caminho especificado
