@@ -99,7 +99,75 @@ int myFSIsIdle (Disk *d) {
 //blocos disponiveis no disco, se formatado com sucesso. Caso contrario,
 //retorna -1.
 int myFSFormat (Disk *d, unsigned int blockSize) {
-	return -1;
+    if (!d || blockSize == 0 || blockSize % DISK_SECTORDATASIZE != 0)
+        return -1;
+
+    unsigned long long totalSectors = diskGetNumSectors(d);
+    unsigned int inodeStart = inodeAreaBeginSector();
+    unsigned int sectorsPerBlock = blockSize / DISK_SECTORDATASIZE;
+    unsigned int blocksPerBitmapSector = DISK_SECTORDATASIZE * 8u;
+    if (totalSectors <= inodeStart || totalSectors - 1 > UINT_MAX)
+        return -1;
+
+    // Reserva um setor de i-nodes a cada 16 blocos estimados, no minimo um.
+    unsigned int inodeSectors = totalSectors / sectorsPerBlock / 16u;
+    if (inodeSectors == 0) inodeSectors = 1;
+    // Mantem os offsets em bytes da API de i-nodes dentro do limite.
+    if (inodeSectors > UINT_MAX / DISK_SECTORDATASIZE)
+        inodeSectors = UINT_MAX / DISK_SECTORDATASIZE;
+
+    unsigned int bitmapStart = inodeStart + inodeSectors;
+    if (bitmapStart >= totalSectors) return -1;
+
+    // Cada setor de bitmap cobre um grupo de blocos. A conta inclui o
+    // custo do bitmap para descobrir quantos blocos cabem na area restante.
+    unsigned long long remainingSectors = totalSectors - bitmapStart;
+    unsigned int dataBlocks = remainingSectors * blocksPerBitmapSector /
+        ((unsigned long long)sectorsPerBlock * blocksPerBitmapSector + 1);
+    if (dataBlocks == 0 || dataBlocks > INT_MAX) return -1;
+    unsigned int bitmapSectors = (dataBlocks + blocksPerBitmapSector - 1) /
+                                 blocksPerBitmapSector;
+    MyFSSuperblock sb = {
+        .magic = MYFS_MAGIC,
+        .version = MYFS_VERSION,
+        .blockSize = blockSize,
+        .inodeSectors = inodeSectors,
+        .bitmapStart = bitmapStart,
+        .bitmapSectors = bitmapSectors,
+        .dataStart = bitmapStart + bitmapSectors,
+        .dataBlocks = dataBlocks,
+        .rootInode = MYFS_ROOT_INODE
+    };
+    if (!superblockValid(d, &sb)) return -1;
+
+    // Invalida uma formatacao anterior antes de alterar seus metadados.
+    unsigned char emptySector[DISK_SECTORDATASIZE] = {0};
+    if (diskWriteSector(d, MYFS_SUPERBLOCK_SECTOR, emptySector) != 0)
+        return -1;
+
+    Inode *root = inodeCreate(sb.rootInode, d);
+    if (!root) return -1;
+    inodeSetFileType(root, FILETYPE_DIR);
+    inodeSetRefCount(root, 1);
+    int result = inodeSave(root);
+    free(root);
+    if (result != 0) return -1;
+
+    // A busca da API devolve o numero gravado no i-node livre.
+    unsigned int inodeCount = inodeSectors * inodeNumInodesPerSector();
+    for (unsigned int number = sb.rootInode + 1; number <= inodeCount; number++) {
+        Inode *inode = inodeCreate(number, d);
+        if (!inode) return -1;
+        free(inode);
+    }
+
+    // Um bitmap zerado indica que todos os blocos de dados estao livres.
+    for (unsigned int sector = sb.bitmapStart; sector < sb.dataStart; sector++) {
+        if (diskWriteSector(d, sector, emptySector) != 0) return -1;
+    }
+
+    if (superblockSave(d, &sb) != 0) return -1;
+    return sb.dataBlocks;
 }
 
 //Funcao para montagem/desmontagem do sistema de arquivos, se possível.
