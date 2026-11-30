@@ -133,6 +133,121 @@ static inline int bitmapSetBlockUsed(Disk *d, unsigned int block, int used) {
     return diskWriteSector(d, sector.lba, sector.data);
 }
 
+// Retorna o indice do primeiro bloco livre ou -1 em caso de erro ou disco cheio.
+static int bitmapFindFreeBlock(Disk *d) {
+    const MyFSSuperblock *sb = &mountedFS.superblock;
+    unsigned char sector[DISK_SECTORDATASIZE];
+    for (unsigned int first = 0; first < sb->dataBlocks;
+         first += MYFS_BLOCKS_PER_BITMAP_SECTOR) {
+        unsigned int lba = sb->bitmapStart + first / MYFS_BLOCKS_PER_BITMAP_SECTOR;
+        if (diskReadSector(d, lba, sector) != 0) return -1;
+
+        unsigned int bits = sb->dataBlocks - first;
+        if (bits > MYFS_BLOCKS_PER_BITMAP_SECTOR)
+            bits = MYFS_BLOCKS_PER_BITMAP_SECTOR;
+        for (unsigned int bit = 0; bit < bits; bit++) {
+            if ((sector[bit / 8u] & (1u << (bit % 8u))) == 0)
+                return first + bit;
+        }
+    }
+    return -1;
+}
+
+// Retorna o LBA do primeiro setor do bloco reservado ou 0 se falhar.
+static inline unsigned int allocBlock(Disk *d) {
+    if (!d || d != mountedFS.disk) return 0;
+
+    int block = bitmapFindFreeBlock(d);
+    if (block < 0 || bitmapSetBlockUsed(d, block, 1) != 0) return 0;
+
+    const MyFSSuperblock *sb = &mountedFS.superblock;
+    unsigned int sectorsPerBlock = sb->blockSize / DISK_SECTORDATASIZE;
+    return sb->dataStart + (unsigned int)block * sectorsPerBlock;
+}
+
+// O chamador deve desvincular o bloco do i-node antes de liberar seu LBA.
+static inline int freeBlock(Disk *d, unsigned int lba) {
+    const MyFSSuperblock *sb = &mountedFS.superblock;
+    if (!d || d != mountedFS.disk || lba < sb->dataStart) return -1;
+
+    unsigned int sectorsPerBlock = sb->blockSize / DISK_SECTORDATASIZE;
+    unsigned int offset = lba - sb->dataStart;
+    if (offset % sectorsPerBlock != 0) return -1;
+    return bitmapSetBlockUsed(d, offset / sectorsPerBlock, 0);
+}
+
+static int inodeHasBlocks(Inode *inode) {
+    if (inodeGetNextNumber(inode) != 0) return 1;
+    for (unsigned int block = 0; block < inodeNumBlockAddresses(); block++) {
+        if (inodeGetBlockAddr(inode, block) != 0) return 1;
+    }
+    return 0;
+}
+
+// Reserva o i-node pelo tipo, mesmo sem blocos ou links. O chamador recebe
+// o objeto em memoria e deve libera-lo com free() depois de usa-lo.
+static inline Inode *allocInode(Disk *d, unsigned int fileType) {
+    if (!d || d != mountedFS.disk ||
+        (fileType != FILETYPE_REGULAR && fileType != FILETYPE_DIR))
+        return NULL;
+
+    const MyFSSuperblock *sb = &mountedFS.superblock;
+    unsigned int inodeCount = sb->inodeSectors * inodeNumInodesPerSector();
+    for (unsigned int slot = sb->rootInode; slot < inodeCount; slot++) {
+        unsigned int number = slot + 1;
+        Inode *inode = inodeLoad(number, d);
+        if (!inode) return NULL;
+        if (inodeGetNumber(inode) == number && inodeGetFileType(inode) == 0 &&
+            inodeGetFileSize(inode) == 0 && inodeGetRefCount(inode) == 0 &&
+            !inodeHasBlocks(inode)) {
+            inodeSetFileType(inode, fileType);
+            if (inodeSave(inode) == 0) return inode;
+            free(inode);
+            return NULL;
+        }
+        free(inode);
+    }
+    return NULL;
+}
+
+// Valida a cadeia antes de delegar a limpeza recursiva a inodeClear().
+static int inodeChainValid(Disk *d, Inode *inode, unsigned int inodeCount) {
+    unsigned int next = inodeGetNextNumber(inode);
+    unsigned int remaining = inodeCount - 1;
+    while (next != 0) {
+        if (next <= MYFS_ROOT_INODE || next > inodeCount || remaining == 0)
+            return 0;
+
+        Inode *extension = inodeLoad(next, d);
+        if (!extension) return 0;
+        unsigned int number = inodeGetNumber(extension);
+        unsigned int following = inodeGetNextNumber(extension);
+        free(extension);
+        if (number != next) return 0;
+        next = following;
+        remaining--;
+    }
+    return 1;
+}
+
+// Libera os i-nodes de um arquivo sem links. O chamador verifica os
+// descritores e guarda os LBAs para devolve-los ao bitmap apos a limpeza.
+static inline int freeInode(Disk *d, unsigned int number) {
+    const MyFSSuperblock *sb = &mountedFS.superblock;
+    unsigned int inodeCount = sb->inodeSectors * inodeNumInodesPerSector();
+    if (!d || d != mountedFS.disk || number <= sb->rootInode || number > inodeCount)
+        return -1;
+
+    Inode *inode = inodeLoad(number, d);
+    if (!inode) return -1;
+    int result = -1;
+    if (inodeGetNumber(inode) == number && inodeGetRefCount(inode) == 0 &&
+        inodeChainValid(d, inode, inodeCount))
+        result = inodeClear(inode);
+    free(inode);
+    return result;
+}
+
 //Funcao para verificacao se o sistema de arquivos está ocioso, ou seja,
 //se nao ha quisquer descritores de arquivos em uso atualmente. Retorna
 //um positivo se ocioso ou, caso contrario, 0.
