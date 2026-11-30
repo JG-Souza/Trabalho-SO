@@ -29,13 +29,65 @@ typedef struct {
 
 #define MYFS_SB_FIELDS 9u
 
+typedef struct {
+    Disk *disk;            // NULL indica uma entrada livre.
+    unsigned int inumber;
+    unsigned int type;
+    unsigned int offset;
+} MyFSDescriptor;
+
 // A VFS do simulador admite um unico sistema de arquivos raiz montado.
 typedef struct {
     Disk *disk;
     MyFSSuperblock superblock;
+    MyFSDescriptor descriptors[MAX_FDS];
 } MyFSMount;
 
 static MyFSMount mountedFS;
+
+// O chamador ja deve ter verificado o i-node e seu tipo. Retorna um
+// descritor de 1 a MAX_FDS, com cursor no inicio, ou -1 se falhar.
+static inline int allocFD(Disk *d, unsigned int inumber, unsigned int type) {
+    const MyFSSuperblock *sb = &mountedFS.superblock;
+    if (!d || d != mountedFS.disk || inumber == 0 ||
+        inumber > sb->inodeSectors * inodeNumInodesPerSector() ||
+        (type != FILETYPE_REGULAR && type != FILETYPE_DIR))
+        return -1;
+
+    for (int slot = 0; slot < MAX_FDS; slot++) {
+        MyFSDescriptor *descriptor = &mountedFS.descriptors[slot];
+        if (descriptor->disk) continue;
+        *descriptor = (MyFSDescriptor){.disk = d, .inumber = inumber, .type = type};
+        return slot + 1;
+    }
+    return -1;
+}
+
+// Retorna a entrada ativa do tipo solicitado ou NULL.
+static inline MyFSDescriptor *getFD(int fd, unsigned int type) {
+    if (fd < 1 || fd > MAX_FDS) return NULL;
+    MyFSDescriptor *descriptor = &mountedFS.descriptors[fd - 1];
+    if (!descriptor->disk || descriptor->type != type) return NULL;
+    return descriptor;
+}
+
+static inline int releaseFD(int fd, unsigned int type) {
+    MyFSDescriptor *descriptor = getFD(fd, type);
+    if (!descriptor) return -1;
+    *descriptor = (MyFSDescriptor){0};
+    return 0;
+}
+
+// Com inumber igual a 0, verifica todos os descritores do disco.
+static int hasOpenFD(Disk *d, unsigned int inumber) {
+    if (!d) return 0;
+    for (int slot = 0; slot < MAX_FDS; slot++) {
+        const MyFSDescriptor *descriptor = &mountedFS.descriptors[slot];
+        if (descriptor->disk == d && (inumber == 0 || descriptor->inumber == inumber))
+            return 1;
+    }
+    return 0;
+}
 
 // Valida o layout antes de gravar ou aceitar metadados vindos do disco.
 static int superblockValid(Disk *d, const MyFSSuperblock *sb) {
@@ -230,12 +282,13 @@ static int inodeChainValid(Disk *d, Inode *inode, unsigned int inodeCount) {
     return 1;
 }
 
-// Libera os i-nodes de um arquivo sem links. O chamador verifica os
-// descritores e guarda os LBAs para devolve-los ao bitmap apos a limpeza.
+// Libera os i-nodes de um arquivo sem links ou descritores abertos.
+// O chamador guarda os LBAs para devolve-los ao bitmap apos a limpeza.
 static inline int freeInode(Disk *d, unsigned int number) {
     const MyFSSuperblock *sb = &mountedFS.superblock;
     unsigned int inodeCount = sb->inodeSectors * inodeNumInodesPerSector();
-    if (!d || d != mountedFS.disk || number <= sb->rootInode || number > inodeCount)
+    if (!d || d != mountedFS.disk || number <= sb->rootInode ||
+        number > inodeCount || hasOpenFD(d, number))
         return -1;
 
     Inode *inode = inodeLoad(number, d);
@@ -252,8 +305,7 @@ static inline int freeInode(Disk *d, unsigned int number) {
 //se nao ha quisquer descritores de arquivos em uso atualmente. Retorna
 //um positivo se ocioso ou, caso contrario, 0.
 int myFSIsIdle (Disk *d) {
-    // A tabela de descritores vai complementar esta verificacao.
-    return d && d == mountedFS.disk;
+    return d && d == mountedFS.disk && !hasOpenFD(d, 0);
 }
 
 //Funcao para formatacao de um disco com o novo sistema de arquivos
