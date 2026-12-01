@@ -538,5 +538,22 @@ int myFSCloseDir (int fd) {
 //o sistema de arquivos tenha sido registrado com sucesso.
 //Caso contrario, retorna -1
 int installMyFS (void) {
-	return -1;
+    // A VFS guarda o ponteiro para a tabela durante a execucao do simulador.
+    static FSInfo myFSInfo = {
+        .fsid = 1,
+        .fsname = "MyFS",
+        .isidleFn = myFSIsIdle,
+        .formatFn = myFSFormat,
+        .xMountFn = myFSxMount,
+        .openFn = myFSOpen,
+        .readFn = myFSRead,
+        .writeFn = myFSWrite,
+        .closeFn = myFSClose,
+        .opendirFn = myFSOpenDir,
+        .readdirFn = myFSReadDir,
+        .linkFn = myFSLink,
+        .unlinkFn = myFSUnlink,
+        .closedirFn = myFSCloseDir
+    };
+    return vfsRegisterFS(&myFSInfo);
 }
