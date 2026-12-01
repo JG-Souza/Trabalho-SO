@@ -1,0 +1,11 @@
+# Executavel do simulador
+sim
+*.out
+*.o
+
+# Discos virtuais criados nos testes
+*.dsk
+
+# Arquivos do macOS
+.DS_Store
+__MACOSX/
