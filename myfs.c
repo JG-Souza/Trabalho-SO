@@ -489,7 +489,8 @@ int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
 //Funcao para fechar um arquivo, a partir de um descritor de arquivo
 //existente. Retorna 0 caso bem sucedido, ou -1 caso contrario
 int myFSClose (int fd) {
-	return -1;
+	// Os dados ja foram gravados pelo myFSWrite; basta liberar o descritor.
+	return releaseFD(fd, FILETYPE_REGULAR);
 }
 
 //Funcao para abertura de um diretorio, a partir do caminho
