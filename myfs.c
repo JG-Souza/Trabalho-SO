@@ -1,6 +1,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <limits.h>
+#include <string.h>
 #include "myfs.h"
 #include "vfs.h"
 #include "inode.h"
@@ -217,15 +218,53 @@ static inline unsigned int allocBlock(Disk *d) {
     return sb->dataStart + (unsigned int)block * sectorsPerBlock;
 }
 
-// O chamador deve desvincular o bloco do i-node antes de liberar seu LBA.
-static inline int freeBlock(Disk *d, unsigned int lba) {
+// Aceita apenas o LBA inicial de um bloco da area de dados do disco montado.
+static int blockIndexFromLBA(Disk *d, unsigned int lba) {
     const MyFSSuperblock *sb = &mountedFS.superblock;
     if (!d || d != mountedFS.disk || lba < sb->dataStart) return -1;
 
     unsigned int sectorsPerBlock = sb->blockSize / DISK_SECTORDATASIZE;
     unsigned int offset = lba - sb->dataStart;
-    if (offset % sectorsPerBlock != 0) return -1;
-    return bitmapSetBlockUsed(d, offset / sectorsPerBlock, 0);
+    unsigned int block = offset / sectorsPerBlock;
+    if (offset % sectorsPerBlock != 0 || block >= sb->dataBlocks) return -1;
+    return block;
+}
+
+// O chamador deve desvincular o bloco do i-node antes de liberar seu LBA.
+static inline int freeBlock(Disk *d, unsigned int lba) {
+    int block = blockIndexFromLBA(d, lba);
+    if (block < 0) return -1;
+    return bitmapSetBlockUsed(d, block, 0);
+}
+
+// Le um bloco completo em um buffer de blockSize bytes. Retorna 0 em caso
+// de sucesso ou -1 em caso de erro. Uma falha pode deixar dados no buffer.
+static inline int readBlock(Disk *d, unsigned int lba, void *buffer) {
+    if (!buffer || blockIndexFromLBA(d, lba) < 0) return -1;
+
+    unsigned int sectors = mountedFS.superblock.blockSize / DISK_SECTORDATASIZE;
+    unsigned char *data = buffer;
+    for (unsigned int i = 0; i < sectors; i++) {
+        if (diskReadSector(d, lba + i, data) != 0) return -1;
+        data += DISK_SECTORDATASIZE;
+    }
+    return 0;
+}
+
+// Escreve blockSize bytes. Retorna 0 em caso de sucesso ou -1 em caso de
+// erro. Os setores gravados antes de uma falha podem permanecer alterados.
+static inline int writeBlock(Disk *d, unsigned int lba, const void *buffer) {
+    if (!buffer || blockIndexFromLBA(d, lba) < 0) return -1;
+
+    unsigned int sectors = mountedFS.superblock.blockSize / DISK_SECTORDATASIZE;
+    const unsigned char *data = buffer;
+    unsigned char sector[DISK_SECTORDATASIZE];
+    for (unsigned int i = 0; i < sectors; i++) {
+        memcpy(sector, data, sizeof sector);
+        if (diskWriteSector(d, lba + i, sector) != 0) return -1;
+        data += DISK_SECTORDATASIZE;
+    }
+    return 0;
 }
 
 static int inodeHasBlocks(Inode *inode) {
