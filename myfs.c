@@ -483,13 +483,96 @@ int myFSRead (int fd, char *buf, unsigned int nbytes) {
 //proximo byte apos o ultimo escrito. Retorna o numero de bytes
 //efetivamente escritos em caso de sucesso ou -1, caso contrario
 int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
-	return -1;
+	// Confere o descritor e os parametros.
+	MyFSDescriptor *descriptor = getFD(fd, FILETYPE_REGULAR);
+	if (descriptor == NULL) return -1;
+	if (buf == NULL) return -1;
+	if (nbytes == 0) return 0;
+
+	Disk *d = descriptor->disk;
+	unsigned int blockSize = mountedFS.superblock.blockSize;
+
+	// Carrega o i-node do arquivo.
+	Inode *inode = inodeLoad(descriptor->inumber, d);
+	if (inode == NULL) return -1;
+
+	// Memoria para um bloco: o disco so le e grava blocos inteiros.
+	unsigned char *block = malloc(blockSize);
+	if (block == NULL) {
+		free(inode);
+		return -1;
+	}
+
+	// Quantos blocos o arquivo ja tem (divisao arredondando para cima).
+	// Contamos pelo tamanho porque o inodeGetBlockAddr trava se pedirmos
+	// um bloco que nao existe a partir do 9o (erro no inode.c).
+	unsigned int size = inodeGetFileSize(inode);
+	unsigned int fileBlocks = size / blockSize;
+	if (size % blockSize != 0) fileBlocks++;
+
+	// Escreve um pedaco por bloco ate acabar.
+	unsigned int written = 0;
+	while (written < nbytes) {
+		// Qual bloco do arquivo e qual byte dentro dele.
+		// Ex.: blocos de 512, cursor 700 -> bloco 1, byte 188.
+		unsigned int blockNum = descriptor->offset / blockSize;
+		unsigned int pos = descriptor->offset % blockSize;
+
+		// Quanto cabe neste bloco.
+		unsigned int chunk = blockSize - pos;
+		if (chunk > nbytes - written) chunk = nbytes - written;
+
+		if (blockNum < fileBlocks) {
+			// Bloco ja existe: le, troca so o trecho e grava de volta.
+			unsigned int lba = inodeGetBlockAddr(inode, blockNum);
+			if (readBlock(d, lba, block) != 0) break;
+			memcpy(block + pos, buf + written, chunk);
+			if (writeBlock(d, lba, block) != 0) break;
+		} else {
+			// Arquivo cresceu: pega um bloco livre e comeca zerado.
+			unsigned int lba = allocBlock(d);
+			if (lba == 0) break;
+			memset(block, 0, blockSize);
+			memcpy(block + pos, buf + written, chunk);
+
+			// Grava primeiro e so depois liga o bloco ao i-node.
+			// Se falhar, devolve o bloco ao bitmap.
+			if (writeBlock(d, lba, block) != 0) {
+				freeBlock(d, lba);
+				break;
+			}
+			if (inodeAddBlock(inode, lba) != 0) {
+				freeBlock(d, lba);
+				break;
+			}
+			fileBlocks++;
+		}
+
+		// Avanca o cursor e o contador.
+		descriptor->offset += chunk;
+		written += chunk;
+	}
+
+	// Se o disco encheu no meio, o que ja foi gravado vale.
+	int result = -1;
+	if (written > 0) result = written;
+
+	// Se o cursor passou do fim, o arquivo cresceu: atualiza o tamanho.
+	if (descriptor->offset > size) {
+		inodeSetFileSize(inode, descriptor->offset);
+		if (inodeSave(inode) != 0) result = -1;
+	}
+
+	free(block);
+	free(inode);
+	return result;
 }
 
 //Funcao para fechar um arquivo, a partir de um descritor de arquivo
 //existente. Retorna 0 caso bem sucedido, ou -1 caso contrario
 int myFSClose (int fd) {
-	// Os dados ja foram gravados pelo myFSWrite; basta liberar o descritor.
+	// Libera a posicao do descritor na tabela (0 se ok, -1 se invalido).
+	// Nao ha nada para salvar: o myFSWrite ja grava tudo na hora.
 	return releaseFD(fd, FILETYPE_REGULAR);
 }
 
