@@ -473,7 +473,67 @@ int myFSOpen (Disk *d, const char *path) {
 //do próximo byte apos o ultimo lido. Retorna o numero de bytes
 //efetivamente lidos em caso de sucesso ou -1, caso contrario.
 int myFSRead (int fd, char *buf, unsigned int nbytes) {
-	return -1;
+	// Confere o descritor e os parametros.
+	MyFSDescriptor *descriptor = getFD(fd, FILETYPE_REGULAR);
+	if (descriptor == NULL) return -1;
+	if (buf == NULL) return -1;
+	if (nbytes == 0) return 0;
+
+	Disk *d = descriptor->disk;
+	unsigned int blockSize = mountedFS.superblock.blockSize;
+
+	// Carrega o i-node do arquivo.
+	Inode *inode = inodeLoad(descriptor->inumber, d);
+	if (inode == NULL) return -1;
+
+	// Cursor no fim do arquivo: nao ha mais nada para ler.
+	unsigned int size = inodeGetFileSize(inode);
+	if (descriptor->offset >= size) {
+		free(inode);
+		return 0;
+	}
+
+	// Nao da para ler alem do fim: corta o pedido para o que sobra.
+	// Ex.: arquivo de 10 bytes, cursor 8, pediu 4 -> le so 2.
+	unsigned int remaining = size - descriptor->offset;
+	if (nbytes > remaining) nbytes = remaining;
+
+	// Memoria para um bloco: o disco so le blocos inteiros.
+	unsigned char *block = malloc(blockSize);
+	if (block == NULL) {
+		free(inode);
+		return -1;
+	}
+
+	// Le um pedaco por bloco ate acabar.
+	unsigned int bytesRead = 0;
+	while (bytesRead < nbytes) {
+		// Qual bloco do arquivo e qual byte dentro dele.
+		// Ex.: blocos de 512, cursor 700 -> bloco 1, byte 188.
+		unsigned int blockNum = descriptor->offset / blockSize;
+		unsigned int pos = descriptor->offset % blockSize;
+
+		// Quanto ler deste bloco.
+		unsigned int chunk = blockSize - pos;
+		if (chunk > nbytes - bytesRead) chunk = nbytes - bytesRead;
+
+		// Le o bloco inteiro e copia so o trecho pedido para buf.
+		// O bloco sempre existe, porque nunca lemos alem do tamanho.
+		unsigned int lba = inodeGetBlockAddr(inode, blockNum);
+		if (readBlock(d, lba, block) != 0) break;
+		memcpy(buf + bytesRead, block + pos, chunk);
+
+		// Avanca o cursor e o contador.
+		descriptor->offset += chunk;
+		bytesRead += chunk;
+	}
+
+	free(block);
+	free(inode);
+
+	// Se a leitura falhou no meio, o que ja foi lido vale.
+	if (bytesRead == 0) return -1;
+	return bytesRead;
 }
 
 //Funcao para a escrita de um arquivo, a partir de um descritor de arquivo
