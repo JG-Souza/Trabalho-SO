@@ -462,8 +462,56 @@ int myFSxMount (Disk *d, int x) {
 //em path, no disco montado especificado em d, no modo Read/Write,
 //criando o arquivo se nao existir. Retorna um descritor de arquivo,
 //em caso de sucesso. Retorna -1, caso contrario.
+// Funcoes do diretorio raiz, feitas pelo integrante 3.
+// Procura name na raiz: 1 se achou (preenche *inumber), 0 se nao achou, -1 se erro.
+static int dirFindEntry(const char *name, unsigned int *inumber);
+// Adiciona "name -> inumber" na raiz: 0 se ok, -1 se erro.
+static int dirAddEntry(const char *name, unsigned int inumber);
+
 int myFSOpen (Disk *d, const char *path) {
-	return -1;
+	// Confere o disco e o caminho.
+	if (d == NULL) return -1;
+	if (d != mountedFS.disk) return -1;
+	if (path == NULL) return -1;
+
+	// So existe o diretorio raiz: o caminho tem que ser "/nome".
+	if (path[0] != '/') return -1;
+	const char *name = path + 1;
+
+	// O nome nao pode ser vazio, passar de 255 caracteres nem ter outra "/".
+	unsigned int length = strlen(name);
+	if (length == 0) return -1;
+	if (length > MAX_FILENAME_LENGTH) return -1;
+	if (strchr(name, '/') != NULL) return -1;
+
+	// Procura o nome no diretorio raiz.
+	unsigned int inumber = 0;
+	int found = dirFindEntry(name, &inumber);
+	if (found == -1) return -1;
+
+	if (found == 0) {
+		// Nao existe: cria o arquivo.
+		// Pega um i-node livre, ja marcado como arquivo regular.
+		Inode *inode = allocInode(d, FILETYPE_REGULAR);
+		if (inode == NULL) return -1;
+		inumber = inodeGetNumber(inode);
+
+		// Coloca o nome na raiz. Se falhar, devolve o i-node.
+		if (dirAddEntry(name, inumber) != 0) {
+			free(inode);
+			freeInode(d, inumber);
+			return -1;
+		}
+
+		// Agora um nome aponta para o i-node: refCount = 1.
+		inodeSetRefCount(inode, 1);
+		int saved = inodeSave(inode);
+		free(inode);
+		if (saved != 0) return -1;
+	}
+
+	// Entrega o descritor, com o cursor no inicio do arquivo.
+	return allocFD(d, inumber, FILETYPE_REGULAR);
 }
 	
 //Funcao para a leitura de um arquivo, a partir de um descritor de arquivo
