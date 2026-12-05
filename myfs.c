@@ -923,7 +923,109 @@ int myFSLink (int fd, const char *filename, unsigned int inumber) {
 //identificada pelo nome indicado em filename. Retorna 0 caso bem
 //sucedido, ou -1 caso contrario.
 int myFSUnlink (int fd, const char *filename) {
-	return -1;
+	MyFSDescriptor *directory = getFD(fd, FILETYPE_DIR);
+	if (directory == NULL || filename == NULL ||
+	    directory->inumber != mountedFS.superblock.rootInode ||
+	    filename[0] == '\0' || strlen(filename) > MAX_FILENAME_LENGTH ||
+	    strchr(filename, '/') != NULL)
+		return -1;
+
+	Disk *d = directory->disk;
+	unsigned int inumber;
+	if (dirFindEntry(filename, &inumber) != 1 || hasOpenFD(d, inumber))
+		return -1;
+
+	Inode *file = inodeLoad(inumber, d);
+	if (file == NULL || inodeGetFileType(file) != FILETYPE_REGULAR ||
+	    inodeGetRefCount(file) == 0) {
+		free(file);
+		return -1;
+	}
+
+	unsigned int refCount = inodeGetRefCount(file);
+	unsigned int blockSize = mountedFS.superblock.blockSize;
+	unsigned int fileSize = inodeGetFileSize(file);
+	unsigned int blockCount = fileSize / blockSize;
+	if (fileSize % blockSize != 0) blockCount++;
+	unsigned int *blocks = NULL;
+	if (refCount == 1 && blockCount > 0) {
+		blocks = malloc(blockCount * sizeof(unsigned int));
+		if (blocks == NULL) {
+			free(file);
+			return -1;
+		}
+		for (unsigned int i = 0; i < blockCount; i++) {
+			blocks[i] = inodeGetBlockAddr(file, i);
+			if (blocks[i] == 0) {
+				free(blocks);
+				free(file);
+				return -1;
+			}
+		}
+	}
+
+	Inode *root = inodeLoad(mountedFS.superblock.rootInode, d);
+	if (root == NULL) {
+		free(blocks);
+		free(file);
+		return -1;
+	}
+	unsigned int entries = inodeGetFileSize(root) / blockSize;
+	if (inodeGetFileSize(root) % blockSize != 0) entries++;
+	unsigned char *block = malloc(blockSize);
+	if (block == NULL) {
+		free(root);
+		free(blocks);
+		free(file);
+		return -1;
+	}
+
+	unsigned int lba = 0;
+	for (unsigned int i = 0; i < entries; i++) {
+		lba = inodeGetBlockAddr(root, i);
+		if (lba == 0 || readBlock(d, lba, block) != 0) break;
+		unsigned int number;
+		char2ul(block + MAX_FILENAME_LENGTH + 1, &number);
+		if (number == inumber && strcmp((char *)block, filename) == 0) break;
+		lba = 0;
+	}
+	if (lba == 0) {
+		free(block);
+		free(root);
+		free(blocks);
+		free(file);
+		return -1;
+	}
+
+	memset(block, 0, MAX_FILENAME_LENGTH + 1 + sizeof(unsigned int));
+	inodeSetRefCount(file, refCount - 1);
+	if (inodeSave(file) != 0 || writeBlock(d, lba, block) != 0) {
+		inodeSetRefCount(file, refCount);
+		inodeSave(file);
+		free(block);
+		free(root);
+		free(blocks);
+		free(file);
+		return -1;
+	}
+
+	free(block);
+	free(root);
+	free(file);
+	if (refCount == 1) {
+		if (freeInode(d, inumber) != 0) {
+			free(blocks);
+			return -1;
+		}
+		for (unsigned int i = 0; i < blockCount; i++) {
+			if (freeBlock(d, blocks[i]) != 0) {
+				free(blocks);
+				return -1;
+			}
+		}
+	}
+	free(blocks);
+	return 0;
 }
 
 //Funcao para fechar um diretorio, identificado por um descritor de
