@@ -981,15 +981,22 @@ int myFSUnlink (int fd, const char *filename) {
 	}
 
 	unsigned int lba = 0;
+	int foundEntry = 0;
 	for (unsigned int i = 0; i < entries; i++) {
 		lba = inodeGetBlockAddr(root, i);
-		if (lba == 0 || readBlock(d, lba, block) != 0) break;
+		if (lba == 0 || readBlock(d, lba, block) != 0) {
+			lba = 0;
+			break;
+		}
 		unsigned int number;
 		char2ul(block + MAX_FILENAME_LENGTH + 1, &number);
-		if (number == inumber && strcmp((char *)block, filename) == 0) break;
+		if (number == inumber && strcmp((char *)block, filename) == 0) {
+			foundEntry = 1;
+			break;
+		}
 		lba = 0;
 	}
-	if (lba == 0) {
+	if (!foundEntry) {
 		free(block);
 		free(root);
 		free(blocks);

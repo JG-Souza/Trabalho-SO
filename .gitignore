@@ -1,5 +1,6 @@
 # Executavel do simulador
 sim
+myfs.exe
 *.out
 *.o
 
