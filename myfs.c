@@ -1031,7 +1031,7 @@ int myFSUnlink (int fd, const char *filename) {
 //Funcao para fechar um diretorio, identificado por um descritor de
 //arquivo existente. Retorna 0 caso bem sucedido, ou -1 caso contrario.	
 int myFSCloseDir (int fd) {
-	return -1;
+	return releaseFD(fd, FILETYPE_DIR);
 }
 
 //Funcao para instalar seu sistema de arquivos no S.O., registrando-o junto
