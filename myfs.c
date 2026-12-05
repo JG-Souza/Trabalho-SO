@@ -468,6 +468,170 @@ static int dirFindEntry(const char *name, unsigned int *inumber);
 // Adiciona "name -> inumber" na raiz: 0 se ok, -1 se erro.
 static int dirAddEntry(const char *name, unsigned int inumber);
 
+// Procura um nome na raiz. Cada entrada ocupa um bloco: os primeiros
+// MAX_FILENAME_LENGTH + 1 bytes guardam o nome e os quatro bytes seguintes
+// guardam o numero do i-node. Um numero zero marca uma entrada removida.
+static int dirFindEntry(const char *name, unsigned int *inumber) {
+	if (name == NULL || inumber == NULL) return -1;
+
+	unsigned int nameLength = strlen(name);
+	if (nameLength == 0 || nameLength > MAX_FILENAME_LENGTH ||
+	    strchr(name, '/') != NULL)
+		return -1;
+
+	Disk *d = mountedFS.disk;
+	if (d == NULL) return -1;
+
+	Inode *root = inodeLoad(mountedFS.superblock.rootInode, d);
+	if (root == NULL) return -1;
+	if (inodeGetNumber(root) != mountedFS.superblock.rootInode ||
+	    inodeGetFileType(root) != FILETYPE_DIR) {
+		free(root);
+		return -1;
+	}
+
+	unsigned int blockSize = mountedFS.superblock.blockSize;
+	unsigned int directorySize = inodeGetFileSize(root);
+	unsigned int entryCount = directorySize / blockSize;
+	if (directorySize % blockSize != 0) entryCount++;
+
+	unsigned char *block = malloc(blockSize);
+	if (block == NULL) {
+		free(root);
+		return -1;
+	}
+
+	int result = 0;
+	for (unsigned int entry = 0; entry < entryCount; entry++) {
+		unsigned int lba = inodeGetBlockAddr(root, entry);
+		if (lba == 0 || readBlock(d, lba, block) != 0) {
+			result = -1;
+			break;
+		}
+
+		unsigned int storedInumber = 0;
+		char2ul(block + MAX_FILENAME_LENGTH + 1, &storedInumber);
+		if (storedInumber == 0) continue;
+
+		if (memcmp(block, name, nameLength) == 0 &&
+		    block[nameLength] == '\0') {
+			*inumber = storedInumber;
+			result = 1;
+			break;
+		}
+	}
+
+	free(block);
+	free(root);
+	return result;
+}
+
+// Adiciona uma entrada nova na raiz, reutilizando uma entrada removida quando
+// possivel. O contador de referencias do i-node e atualizado pelo chamador.
+static int dirAddEntry(const char *name, unsigned int inumber) {
+	if (name == NULL || inumber == 0) return -1;
+
+	unsigned int nameLength = strlen(name);
+	if (nameLength == 0 || nameLength > MAX_FILENAME_LENGTH ||
+	    strchr(name, '/') != NULL)
+		return -1;
+
+	Disk *d = mountedFS.disk;
+	if (d == NULL) return -1;
+
+	unsigned int existingInumber = 0;
+	int found = dirFindEntry(name, &existingInumber);
+	if (found != 0) return -1;
+
+	Inode *target = inodeLoad(inumber, d);
+	if (target == NULL) return -1;
+	int validTarget = inodeGetNumber(target) == inumber &&
+	                  inodeGetFileType(target) == FILETYPE_REGULAR;
+	free(target);
+	if (!validTarget) return -1;
+
+	Inode *root = inodeLoad(mountedFS.superblock.rootInode, d);
+	if (root == NULL) return -1;
+	if (inodeGetNumber(root) != mountedFS.superblock.rootInode ||
+	    inodeGetFileType(root) != FILETYPE_DIR) {
+		free(root);
+		return -1;
+	}
+
+	unsigned int blockSize = mountedFS.superblock.blockSize;
+	unsigned int directorySize = inodeGetFileSize(root);
+	unsigned int entryCount = directorySize / blockSize;
+	if (directorySize % blockSize != 0) entryCount++;
+	unsigned char *block = malloc(blockSize);
+	if (block == NULL) {
+		free(root);
+		return -1;
+	}
+
+	unsigned int slot = entryCount;
+	for (unsigned int entry = 0; entry < entryCount; entry++) {
+		unsigned int lba = inodeGetBlockAddr(root, entry);
+		if (lba == 0 || readBlock(d, lba, block) != 0) {
+			free(block);
+			free(root);
+			return -1;
+		}
+		unsigned int storedInumber = 0;
+		char2ul(block + MAX_FILENAME_LENGTH + 1, &storedInumber);
+		if (storedInumber == 0) {
+			slot = entry;
+			break;
+		}
+	}
+
+	unsigned int lba;
+	if (slot == entryCount) {
+		lba = allocBlock(d);
+		if (lba == 0) {
+			free(block);
+			free(root);
+			return -1;
+		}
+		memset(block, 0, blockSize);
+		if (writeBlock(d, lba, block) != 0 || inodeAddBlock(root, lba) != 0) {
+			freeBlock(d, lba);
+			free(block);
+			free(root);
+			return -1;
+		}
+	}
+	else {
+		lba = inodeGetBlockAddr(root, slot);
+		if (lba == 0 || readBlock(d, lba, block) != 0) {
+			free(block);
+			free(root);
+			return -1;
+		}
+	}
+
+	memset(block, 0, blockSize);
+	memcpy(block, name, nameLength + 1);
+	ul2char(inumber, block + MAX_FILENAME_LENGTH + 1);
+	if (writeBlock(d, lba, block) != 0) {
+		free(block);
+		free(root);
+		return -1;
+	}
+
+	if (slot == entryCount) {
+		inodeSetFileSize(root, (entryCount + 1) * blockSize);
+		if (inodeSave(root) != 0) {
+			free(block);
+			free(root);
+			return -1;
+		}
+	}
+
+	free(block);
+	free(root);
+	return 0;
+}
+
 int myFSOpen (Disk *d, const char *path) {
 	// Confere o disco e o caminho.
 	if (d == NULL) return -1;
