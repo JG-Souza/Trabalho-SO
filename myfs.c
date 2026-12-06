@@ -7,9 +7,8 @@
 #include "inode.h"
 #include "util.h"
 
-// Infraestrutura: superbloco (formato persistente, versao 1).
-// Setor 0 reservado, setor 1 superbloco, setor 2 em diante i-nodes.
-// Depois dos i-nodes: bitmap de blocos de dados e blocos de dados.
+// O setor 0 fica reservado. O setor 1 guarda o superbloco.
+// A partir do setor 2 vêm os i-nodes, o bitmap e os blocos de dados.
 #define MYFS_SUPERBLOCK_SECTOR 1u
 #define MYFS_MAGIC 0x4D594653u
 #define MYFS_VERSION 1u
@@ -20,24 +19,24 @@ typedef struct {
     unsigned int magic;
     unsigned int version;
     unsigned int blockSize;       // Bytes por bloco
-    unsigned int inodeSectors;    // Quantidade de setores de i-nodes
-    unsigned int bitmapStart;     // LBA inicial do bitmap de blocos
-    unsigned int bitmapSectors;   // Quantidade de setores do bitmap
-    unsigned int dataStart;       // LBA inicial da area de dados
-    unsigned int dataBlocks;      // Quantidade de blocos na area de dados
-    unsigned int rootInode;       // Numero do i-node do diretorio raiz
+    unsigned int inodeSectors;    // Setores reservados aos i-nodes
+    unsigned int bitmapStart;     // Primeiro setor do bitmap
+    unsigned int bitmapSectors;   // Setores do bitmap
+    unsigned int dataStart;       // Primeiro setor da área de dados
+    unsigned int dataBlocks;      // Blocos da área de dados
+    unsigned int rootInode;       // Número do i-node da raiz
 } MyFSSuperblock;
 
 #define MYFS_SB_FIELDS 9u
 
 typedef struct {
-    Disk *disk;            // NULL indica uma entrada livre.
+    Disk *disk;            // NULL indica um descritor livre.
     unsigned int inumber;
     unsigned int type;
     unsigned int offset;
 } MyFSDescriptor;
 
-// A VFS do simulador admite um unico sistema de arquivos raiz montado.
+// O simulador mantém um único disco montado como raiz.
 typedef struct {
     Disk *disk;
     MyFSSuperblock superblock;
@@ -46,8 +45,7 @@ typedef struct {
 
 static MyFSMount mountedFS;
 
-// O chamador ja deve ter verificado o i-node e seu tipo. Retorna um
-// descritor de 1 a MAX_FDS, com cursor no inicio, ou -1 se falhar.
+// O chamador já verificou o i-node. O descritor começa em 1 e o cursor começa em 0.
 static inline int allocFD(Disk *d, unsigned int inumber, unsigned int type) {
     const MyFSSuperblock *sb = &mountedFS.superblock;
     if (!d || d != mountedFS.disk || inumber == 0 ||
@@ -64,7 +62,7 @@ static inline int allocFD(Disk *d, unsigned int inumber, unsigned int type) {
     return -1;
 }
 
-// Retorna a entrada ativa do tipo solicitado ou NULL.
+// Confere se o descritor está em uso e corresponde ao tipo de arquivo esperado.
 static inline MyFSDescriptor *getFD(int fd, unsigned int type) {
     if (fd < 1 || fd > MAX_FDS) return NULL;
     MyFSDescriptor *descriptor = &mountedFS.descriptors[fd - 1];
@@ -79,7 +77,7 @@ static inline int releaseFD(int fd, unsigned int type) {
     return 0;
 }
 
-// Com inumber igual a 0, verifica todos os descritores do disco.
+// Com inumber igual a 0, procura qualquer descritor aberto no disco.
 static int hasOpenFD(Disk *d, unsigned int inumber) {
     if (!d) return 0;
     for (int slot = 0; slot < MAX_FDS; slot++) {
@@ -90,7 +88,7 @@ static int hasOpenFD(Disk *d, unsigned int inumber) {
     return 0;
 }
 
-// Valida o layout antes de gravar ou aceitar metadados vindos do disco.
+// Confere se as regiões são contíguas, se cabem no disco e se o bitmap cobre todos os blocos.
 static int superblockValid(Disk *d, const MyFSSuperblock *sb) {
     if (!d || !sb || sb->magic != MYFS_MAGIC ||
         sb->version != MYFS_VERSION || sb->rootInode != MYFS_ROOT_INODE ||
@@ -112,8 +110,7 @@ static int superblockValid(Disk *d, const MyFSSuperblock *sb) {
            dataEnd <= diskGetNumSectors(d) && dataEnd - 1 <= UINT_MAX;
 }
 
-// Serializa os campos, sem depender do alinhamento de structs em memoria.
-// Retorna 0 em caso de sucesso e -1 em caso de erro.
+// Grava os campos separadamente para que o formato em disco não dependa da estrutura em memória.
 static int superblockSave(Disk *d, const MyFSSuperblock *sb) {
     if (!superblockValid(d, sb)) return -1;
     unsigned char sector[DISK_SECTORDATASIZE] = {0};
@@ -127,14 +124,14 @@ static int superblockSave(Disk *d, const MyFSSuperblock *sb) {
     return diskWriteSector(d, MYFS_SUPERBLOCK_SECTOR, sector);
 }
 
-// Le e valida o superbloco; nao altera a saida se houver erro.
+// Só entrega o superbloco lido depois de conferir os campos.
 static int superblockLoad(Disk *d, MyFSSuperblock *sb) {
     unsigned char sector[DISK_SECTORDATASIZE];
     unsigned int fields[MYFS_SB_FIELDS] = {0};
     if (!d || !sb || diskReadSector(d, MYFS_SUPERBLOCK_SECTOR, sector) != 0)
         return -1;
     for (unsigned int i = 0; i < MYFS_SB_FIELDS; i++) {
-        // A conversao usa unsigned antes do deslocamento de bits.
+        // O cast para unsigned evita deslocar um valor com sinal.
         for (unsigned int j = 0; j < sizeof(unsigned int); j++)
             fields[i] |= (unsigned int)sector[i * sizeof(unsigned int) + j]
                          << (j * 8u);
@@ -155,7 +152,7 @@ typedef struct {
     unsigned char data[DISK_SECTORDATASIZE];
 } MyFSBitmapSector;
 
-// O indice 0 representa o primeiro bloco de dados, no setor dataStart.
+// O bit 0 corresponde ao primeiro bloco de dados, que começa no setor dataStart.
 static int bitmapReadBlock(Disk *d, unsigned int block, MyFSBitmapSector *sector) {
     const MyFSSuperblock *sb = &mountedFS.superblock;
     if (!d || d != mountedFS.disk || block >= sb->dataBlocks) return -1;
@@ -166,15 +163,14 @@ static int bitmapReadBlock(Disk *d, unsigned int block, MyFSBitmapSector *sector
     return diskReadSector(d, sector->lba, sector->data);
 }
 
-// Retorna 1 para ocupado, 0 para livre e -1 em caso de erro.
+// Retorna 1 se o bloco está ocupado, 0 se está livre e -1 em caso de erro.
 static inline int bitmapBlockIsUsed(Disk *d, unsigned int block) {
     MyFSBitmapSector sector;
     if (bitmapReadBlock(d, block, &sector) != 0) return -1;
     return (sector.data[sector.byteIndex] & sector.mask) != 0;
 }
 
-// Grava apenas o bit do bloco, preservando os outros bits do setor.
-// Retorna 0 em caso de sucesso e -1 em caso de erro.
+// Altera o bit do bloco e grava o setor, preservando os bits vizinhos.
 static inline int bitmapSetBlockUsed(Disk *d, unsigned int block, int used) {
     MyFSBitmapSector sector;
     if (bitmapReadBlock(d, block, &sector) != 0) return -1;
@@ -186,7 +182,7 @@ static inline int bitmapSetBlockUsed(Disk *d, unsigned int block, int used) {
     return diskWriteSector(d, sector.lba, sector.data);
 }
 
-// Retorna o indice do primeiro bloco livre ou -1 em caso de erro ou disco cheio.
+// Procura um bit livre por setor, até o último bloco da área de dados.
 static int bitmapFindFreeBlock(Disk *d) {
     const MyFSSuperblock *sb = &mountedFS.superblock;
     unsigned char sector[DISK_SECTORDATASIZE];
@@ -206,7 +202,7 @@ static int bitmapFindFreeBlock(Disk *d) {
     return -1;
 }
 
-// Retorna o LBA do primeiro setor do bloco reservado ou 0 se falhar.
+// Reserva o primeiro bloco livre e retorna seu setor inicial. Zero indica falha.
 static inline unsigned int allocBlock(Disk *d) {
     if (!d || d != mountedFS.disk) return 0;
 
@@ -218,7 +214,7 @@ static inline unsigned int allocBlock(Disk *d) {
     return sb->dataStart + (unsigned int)block * sectorsPerBlock;
 }
 
-// Aceita apenas o LBA inicial de um bloco da area de dados do disco montado.
+// Converte o setor inicial de um bloco de dados no índice usado pelo bitmap.
 static int blockIndexFromLBA(Disk *d, unsigned int lba) {
     const MyFSSuperblock *sb = &mountedFS.superblock;
     if (!d || d != mountedFS.disk || lba < sb->dataStart) return -1;
@@ -230,15 +226,14 @@ static int blockIndexFromLBA(Disk *d, unsigned int lba) {
     return block;
 }
 
-// O chamador deve desvincular o bloco do i-node antes de liberar seu LBA.
+// Libera o bloco no bitmap. O chamador deve antes remover a referência do i-node.
 static inline int freeBlock(Disk *d, unsigned int lba) {
     int block = blockIndexFromLBA(d, lba);
     if (block < 0) return -1;
     return bitmapSetBlockUsed(d, block, 0);
 }
 
-// Le um bloco completo em um buffer de blockSize bytes. Retorna 0 em caso
-// de sucesso ou -1 em caso de erro. Uma falha pode deixar dados no buffer.
+// Lê um bloco setor por setor. Se houver erro, o buffer pode já conter os setores anteriores.
 static inline int readBlock(Disk *d, unsigned int lba, void *buffer) {
     if (!buffer || blockIndexFromLBA(d, lba) < 0) return -1;
 
@@ -251,8 +246,7 @@ static inline int readBlock(Disk *d, unsigned int lba, void *buffer) {
     return 0;
 }
 
-// Escreve blockSize bytes. Retorna 0 em caso de sucesso ou -1 em caso de
-// erro. Os setores gravados antes de uma falha podem permanecer alterados.
+// Escreve um bloco setor por setor. Uma falha pode deixar parte do bloco gravada.
 static inline int writeBlock(Disk *d, unsigned int lba, const void *buffer) {
     if (!buffer || blockIndexFromLBA(d, lba) < 0) return -1;
 
@@ -293,8 +287,7 @@ static Inode *findFreeInode(Disk *d, unsigned int first) {
     return NULL;
 }
 
-// Reserva o i-node pelo tipo, mesmo sem blocos ou links. O chamador recebe
-// o objeto em memoria e deve libera-lo com free() depois de usa-lo.
+// Marca o i-node como ocupado pelo tipo. O chamador libera o objeto em memória com free().
 static inline Inode *allocInode(Disk *d, unsigned int fileType) {
     if (!d || d != mountedFS.disk ||
         (fileType != FILETYPE_REGULAR && fileType != FILETYPE_DIR))
@@ -308,7 +301,7 @@ static inline Inode *allocInode(Disk *d, unsigned int fileType) {
     return NULL;
 }
 
-// Valida a cadeia antes de delegar a limpeza recursiva a inodeClear().
+// Limita a busca à área de i-nodes e evita seguir um ciclo ao limpar a cadeia.
 static int inodeChainValid(Disk *d, Inode *inode, unsigned int inodeCount) {
     unsigned int next = inodeGetNextNumber(inode);
     unsigned int remaining = inodeCount - 1;
@@ -328,8 +321,7 @@ static int inodeChainValid(Disk *d, Inode *inode, unsigned int inodeCount) {
     return 1;
 }
 
-// Libera os i-nodes de um arquivo sem links ou descritores abertos.
-// O chamador guarda os LBAs para devolve-los ao bitmap apos a limpeza.
+// Limpa um i-node sem nomes nem descritores abertos. O chamador cuida dos blocos no bitmap.
 static inline int freeInode(Disk *d, unsigned int number) {
     const MyFSSuperblock *sb = &mountedFS.superblock;
     unsigned int inodeCount = sb->inodeSectors * inodeNumInodesPerSector();
@@ -347,7 +339,7 @@ static inline int freeInode(Disk *d, unsigned int number) {
     return result;
 }
 
-// Um arquivo vazio ja tem um bloco, mas seu tamanho continua zero.
+// Um arquivo vazio já reserva um bloco para a API não confundir seu i-node com um i-node livre.
 static unsigned int reserveFirstBlock(Disk *d, Inode *inode) {
     unsigned char *empty = calloc(1, mountedFS.superblock.blockSize);
     if (!empty) return 0;
@@ -361,8 +353,8 @@ static unsigned int reserveFirstBlock(Disk *d, Inode *inode) {
     return lba;
 }
 
-// O inode.c do simulador guarda 14 enderecos em cada i-node de extensao.
-// Antes de criar uma extensao, verifica onde a busca da API vai parar.
+// As extensões do simulador guardam 14 endereços. Antes de criar outra,
+// verificamos se há um i-node livre dentro da área reservada.
 static int appendBlock(Disk *d, Inode *inode, unsigned int index, unsigned int lba) {
     unsigned int direct = inodeNumBlockAddresses();
     if (index < direct || (index - direct) % 14u != 0)
@@ -390,7 +382,7 @@ static int appendBlock(Disk *d, Inode *inode, unsigned int index, unsigned int l
         Inode *candidate = inodeLoad(slot + 1, d);
         if (!candidate) return -1;
         if (inodeGetBlockAddr(candidate, 0) == 0) {
-            // Imagens antigas podem conter arquivos vazios sem bloco inicial.
+            // Em discos antigos, protege um arquivo vazio antes que a API reutilize seu i-node.
             if (inodeGetNumber(candidate) != slot + 1 ||
                 inodeGetFileType(candidate) != FILETYPE_REGULAR ||
                 inodeGetFileSize(candidate) != 0 || inodeHasBlocks(candidate) ||
@@ -404,17 +396,12 @@ static int appendBlock(Disk *d, Inode *inode, unsigned int index, unsigned int l
     return inodeAddBlock(inode, lba);
 }
 
-//Funcao para verificacao se o sistema de arquivos está ocioso, ou seja,
-//se nao ha quisquer descritores de arquivos em uso atualmente. Retorna
-//um positivo se ocioso ou, caso contrario, 0.
+// O disco montado está ocioso quando todos os descritores estão fechados.
 int myFSIsIdle (Disk *d) {
     return d && d == mountedFS.disk && !hasOpenFD(d, 0);
 }
 
-//Funcao para formatacao de um disco com o novo sistema de arquivos
-//com tamanho de blocos igual a blockSize. Retorna o numero total de
-//blocos disponiveis no disco, se formatado com sucesso. Caso contrario,
-//retorna -1.
+// Formata um disco desmontado e retorna sua capacidade em blocos de dados ou -1.
 int myFSFormat (Disk *d, unsigned int blockSize) {
     if (!d || d == mountedFS.disk || blockSize == 0 ||
         blockSize % DISK_SECTORDATASIZE != 0)
@@ -427,18 +414,18 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
     if (totalSectors <= inodeStart || totalSectors - 1 > UINT_MAX)
         return -1;
 
-    // Reserva um setor de i-nodes a cada 16 blocos estimados, no minimo um.
+    // Reserva pelo menos um setor de i-nodes, usando um setor para cada 16 blocos estimados.
     unsigned int inodeSectors = totalSectors / sectorsPerBlock / 16u;
     if (inodeSectors == 0) inodeSectors = 1;
-    // Mantem os offsets em bytes da API de i-nodes dentro do limite.
+    // Mantém o cálculo das posições dos i-nodes dentro do limite de unsigned int.
     if (inodeSectors > UINT_MAX / DISK_SECTORDATASIZE)
         inodeSectors = UINT_MAX / DISK_SECTORDATASIZE;
 
     unsigned int bitmapStart = inodeStart + inodeSectors;
     if (bitmapStart >= totalSectors) return -1;
 
-    // Cada setor de bitmap cobre um grupo de blocos. A conta inclui o
-    // custo do bitmap para descobrir quantos blocos cabem na area restante.
+    // Cada bloco ocupa setores de dados e precisa de um bit no bitmap.
+    // A conta reserva espaço para os dois na parte restante do disco.
     unsigned long long remainingSectors = totalSectors - bitmapStart;
     unsigned int dataBlocks = remainingSectors * blocksPerBitmapSector /
         ((unsigned long long)sectorsPerBlock * blocksPerBitmapSector + 1);
@@ -458,7 +445,7 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
     };
     if (!superblockValid(d, &sb)) return -1;
 
-    // Invalida uma formatacao anterior antes de alterar seus metadados.
+    // Invalida o superbloco antigo para impedir a montagem se a formatação parar no meio.
     unsigned char emptySector[DISK_SECTORDATASIZE] = {0};
     if (diskWriteSector(d, MYFS_SUPERBLOCK_SECTOR, emptySector) != 0)
         return -1;
@@ -471,7 +458,7 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
     free(root);
     if (result != 0) return -1;
 
-    // A busca da API devolve o numero gravado no i-node livre.
+    // Grava o número de cada i-node livre, pois a busca do simulador usa esse número.
     unsigned int inodeCount = inodeSectors * inodeNumInodesPerSector();
     for (unsigned int number = sb.rootInode + 1; number <= inodeCount; number++) {
         Inode *inode = inodeCreate(number, d);
@@ -479,7 +466,7 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
         free(inode);
     }
 
-    // Um bitmap zerado indica que todos os blocos de dados estao livres.
+    // Começa com todos os blocos de dados livres.
     for (unsigned int sector = sb.bitmapStart; sector < sb.dataStart; sector++) {
         if (diskWriteSector(d, sector, emptySector) != 0) return -1;
     }
@@ -488,16 +475,12 @@ int myFSFormat (Disk *d, unsigned int blockSize) {
     return sb.dataBlocks;
 }
 
-//Funcao para montagem/desmontagem do sistema de arquivos, se possível.
-//Na montagem (x=1) e' a chance de se fazer inicializacoes, como carregar
-//o superbloco na memoria. Na desmontagem (x=0), quaisquer dados pendentes
-//de gravacao devem ser persistidos no disco. Retorna um positivo se a
-//montagem ou desmontagem foi bem sucedida ou, caso contrario, 0.
+// Monta com x=1 e desmonta com x=0. Retorna 1 em caso de sucesso e 0 em caso de falha.
 int myFSxMount (Disk *d, int x) {
     if (x == 0) {
         if (!myFSIsIdle(d)) return 0;
 
-        // A leitura reposiciona o disco virtual e descarrega a escrita em buffer.
+        // A leitura reposiciona o arquivo do disco virtual e força a gravação pendente no buffer.
         unsigned char sector[DISK_SECTORDATASIZE];
         if (diskReadSector(d, MYFS_SUPERBLOCK_SECTOR, sector) != 0) return 0;
 
@@ -522,19 +505,14 @@ int myFSxMount (Disk *d, int x) {
     return 1;
 }
 
-//Funcao para abertura de um arquivo, a partir do caminho especificado
-//em path, no disco montado especificado em d, no modo Read/Write,
-//criando o arquivo se nao existir. Retorna um descritor de arquivo,
-//em caso de sucesso. Retorna -1, caso contrario.
-// Funcoes do diretorio raiz, feitas pelo integrante 3.
-// Procura name na raiz: 1 se achou (preenche *inumber), 0 se nao achou, -1 se erro.
+// A busca na raiz retorna 1 se achar o nome, 0 se ele estiver ausente
+// e -1 em caso de erro.
 static int dirFindEntry(const char *name, unsigned int *inumber);
-// Adiciona "name -> inumber" na raiz: 0 se ok, -1 se erro.
+// A inserção associa o nome ao i-node e retorna 0 ou -1.
 static int dirAddEntry(const char *name, unsigned int inumber);
 
-// Procura um nome na raiz. Cada entrada ocupa um bloco: os primeiros
-// MAX_FILENAME_LENGTH + 1 bytes guardam o nome e os quatro bytes seguintes
-// guardam o numero do i-node. Um numero zero marca uma entrada removida.
+// Cada entrada da raiz ocupa um bloco. O nome, incluindo o byte nulo,
+// fica em um campo de 256 bytes, seguido do número do i-node. Zero indica uma entrada livre.
 static int dirFindEntry(const char *name, unsigned int *inumber) {
 	if (name == NULL || inumber == NULL || name[0] == '\0' ||
 	    strlen(name) > MAX_FILENAME_LENGTH || strchr(name, '/') != NULL ||
@@ -580,8 +558,7 @@ static int dirFindEntry(const char *name, unsigned int *inumber) {
 	return 0;
 }
 
-// Adiciona uma entrada nova na raiz, reutilizando uma entrada removida quando
-// possivel. O contador de referencias do i-node e atualizado pelo chamador.
+// Reaproveita uma entrada livre quando possível. O chamador atualiza a contagem de referências.
 static int dirAddEntry(const char *name, unsigned int inumber) {
 	if (name == NULL || inumber == 0 || name[0] == '\0' ||
 	    strlen(name) > MAX_FILENAME_LENGTH || strchr(name, '/') != NULL ||
@@ -654,23 +631,21 @@ static int dirAddEntry(const char *name, unsigned int inumber) {
 	return result;
 }
 
+// Abre ou cria um arquivo na raiz. Retorna o descritor ou -1.
 int myFSOpen (Disk *d, const char *path) {
-	// Confere o disco e o caminho.
 	if (d == NULL) return -1;
 	if (d != mountedFS.disk) return -1;
 	if (path == NULL) return -1;
 
-	// So existe o diretorio raiz: o caminho tem que ser "/nome".
+	// Os arquivos ficam na raiz e usam caminhos no formato /nome.
 	if (path[0] != '/') return -1;
 	const char *name = path + 1;
 
-	// O nome nao pode ser vazio, passar de 255 caracteres nem ter outra "/".
 	unsigned int length = strlen(name);
 	if (length == 0) return -1;
 	if (length > MAX_FILENAME_LENGTH) return -1;
 	if (strchr(name, '/') != NULL) return -1;
 
-	// Procura o nome no diretorio raiz.
 	unsigned int inumber = 0;
 	int found = dirFindEntry(name, &inumber);
 	if (found == -1) return -1;
@@ -682,8 +657,7 @@ int myFSOpen (Disk *d, const char *path) {
 	int fd = allocFD(d, inumber, FILETYPE_REGULAR);
 	unsigned int lba = fd < 0 ? 0 : reserveFirstBlock(d, inode);
 
-	// A raiz tambem pode precisar de uma extensao durante a insercao.
-	// Por isso o primeiro bloco ja precisa estar ligado ao arquivo.
+	// O arquivo já tem seu primeiro bloco quando a raiz procura espaço para o novo nome.
 	if (lba != 0) {
 		inodeSetRefCount(inode, 1);
 		if (inodeSave(inode) == 0 && dirAddEntry(name, inumber) == 0) {
@@ -698,14 +672,9 @@ int myFSOpen (Disk *d, const char *path) {
 	return -1;
 }
 	
-//Funcao para a leitura de um arquivo, a partir de um descritor de arquivo
-//existente. Os dados devem ser lidos a partir da posicao atual do cursor
-//e copiados para buf. Terao tamanho maximo de nbytes. Ao fim, o cursor
-//deve ter posicao atualizada para que a proxima operacao ocorra a partir
-//do próximo byte apos o ultimo lido. Retorna o numero de bytes
-//efetivamente lidos em caso de sucesso ou -1, caso contrario.
+// Lê a partir do cursor e retorna quantos bytes foram lidos.
+// Retorna 0 no fim do arquivo ou -1 se a leitura falhar antes de copiar dados.
 int myFSRead (int fd, char *buf, unsigned int nbytes) {
-	// Confere o descritor e os parametros.
 	MyFSDescriptor *descriptor = getFD(fd, FILETYPE_REGULAR);
 	if (descriptor == NULL) return -1;
 	if (buf == NULL) return -1;
@@ -714,48 +683,40 @@ int myFSRead (int fd, char *buf, unsigned int nbytes) {
 	Disk *d = descriptor->disk;
 	unsigned int blockSize = mountedFS.superblock.blockSize;
 
-	// Carrega o i-node do arquivo.
 	Inode *inode = inodeLoad(descriptor->inumber, d);
 	if (inode == NULL) return -1;
 
-	// Cursor no fim do arquivo: nao ha mais nada para ler.
 	unsigned int size = inodeGetFileSize(inode);
 	if (descriptor->offset >= size) {
 		free(inode);
 		return 0;
 	}
 
-	// Nao da para ler alem do fim: corta o pedido para o que sobra.
-	// Ex.: arquivo de 10 bytes, cursor 8, pediu 4 -> le so 2.
+	// Limita a leitura aos bytes que faltam até o fim do arquivo.
 	unsigned int remaining = size - descriptor->offset;
 	if (nbytes > remaining) nbytes = remaining;
 
-	// Memoria para um bloco: o disco so le blocos inteiros.
+	// Usa um buffer de um bloco e copia apenas o trecho solicitado.
 	unsigned char *block = malloc(blockSize);
 	if (block == NULL) {
 		free(inode);
 		return -1;
 	}
 
-	// Le um pedaco por bloco ate acabar.
 	unsigned int bytesRead = 0;
 	while (bytesRead < nbytes) {
-		// Qual bloco do arquivo e qual byte dentro dele.
-		// Ex.: blocos de 512, cursor 700 -> bloco 1, byte 188.
+		// A divisão indica o bloco e o resto indica a posição dentro dele.
 		unsigned int blockNum = descriptor->offset / blockSize;
 		unsigned int pos = descriptor->offset % blockSize;
 
-		// Quanto ler deste bloco.
 		unsigned int chunk = blockSize - pos;
 		if (chunk > nbytes - bytesRead) chunk = nbytes - bytesRead;
 
-		// Le o bloco inteiro e copia so o trecho pedido para buf.
-		// O bloco sempre existe, porque nunca lemos alem do tamanho.
+		// Lê o bloco e copia apenas os bytes deste trecho.
 		unsigned int lba = inodeGetBlockAddr(inode, blockNum);
 		if (readBlock(d, lba, block) != 0) break;
 		memcpy(buf + bytesRead, block + pos, chunk);
 
-		// Avanca o cursor e o contador.
 		descriptor->offset += chunk;
 		bytesRead += chunk;
 	}
@@ -763,19 +724,13 @@ int myFSRead (int fd, char *buf, unsigned int nbytes) {
 	free(block);
 	free(inode);
 
-	// Se a leitura falhou no meio, o que ja foi lido vale.
+	// Se houver falha após uma leitura parcial, devolve a contagem já lida.
 	if (bytesRead == 0) return -1;
 	return bytesRead;
 }
 
-//Funcao para a escrita de um arquivo, a partir de um descritor de arquivo
-//existente. Os dados de buf sao copiados para o disco a partir da posição
-//atual do cursor e terao tamanho maximo de nbytes. Ao fim, o cursor deve
-//ter posicao atualizada para que a proxima operacao ocorra a partir do
-//proximo byte apos o ultimo escrito. Retorna o numero de bytes
-//efetivamente escritos em caso de sucesso ou -1, caso contrario
+// Escreve a partir do cursor e retorna quantos bytes foram gravados, ou -1 em caso de falha.
 int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
-	// Confere o descritor e os parametros.
 	MyFSDescriptor *descriptor = getFD(fd, FILETYPE_REGULAR);
 	if (descriptor == NULL) return -1;
 	if (buf == NULL) return -1;
@@ -784,53 +739,47 @@ int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
 	Disk *d = descriptor->disk;
 	unsigned int blockSize = mountedFS.superblock.blockSize;
 
-	// Carrega o i-node do arquivo.
 	Inode *inode = inodeLoad(descriptor->inumber, d);
 	if (inode == NULL) return -1;
 
-	// Memoria para um bloco: o disco so le e grava blocos inteiros.
+	// Usa um buffer de um bloco para preservar os bytes fora de uma escrita parcial.
 	unsigned char *block = malloc(blockSize);
 	if (block == NULL) {
 		free(inode);
 		return -1;
 	}
 
-	// Quantos blocos o arquivo ja tem (divisao arredondando para cima).
-	// Contamos pelo tamanho porque o inodeGetBlockAddr trava se pedirmos
-	// um bloco que nao existe a partir do 9o (erro no inode.c).
+	// O tamanho do arquivo indica quantos blocos já existem. Assim, a busca
+	// de endereços evita consultar uma extensão que ainda não foi criada.
 	unsigned int size = inodeGetFileSize(inode);
 	unsigned int fileBlocks = size / blockSize;
 	if (size % blockSize != 0) fileBlocks++;
-	// O primeiro bloco pode estar reservado mesmo em um arquivo vazio.
+	// Um arquivo vazio pode já ter o primeiro bloco reservado.
 	if (size == 0 && inodeGetBlockAddr(inode, 0) != 0) fileBlocks = 1;
 
-	// Escreve um pedaco por bloco ate acabar.
 	unsigned int written = 0;
 	while (written < nbytes) {
-		// Qual bloco do arquivo e qual byte dentro dele.
-		// Ex.: blocos de 512, cursor 700 -> bloco 1, byte 188.
+		// A divisão indica o bloco e o resto indica a posição dentro dele.
 		unsigned int blockNum = descriptor->offset / blockSize;
 		unsigned int pos = descriptor->offset % blockSize;
 
-		// Quanto cabe neste bloco.
 		unsigned int chunk = blockSize - pos;
 		if (chunk > nbytes - written) chunk = nbytes - written;
 
 		if (blockNum < fileBlocks) {
-			// Bloco ja existe: le, troca so o trecho e grava de volta.
+			// Preserva os bytes que ficam fora do trecho sobrescrito.
 			unsigned int lba = inodeGetBlockAddr(inode, blockNum);
 			if (readBlock(d, lba, block) != 0) break;
 			memcpy(block + pos, buf + written, chunk);
 			if (writeBlock(d, lba, block) != 0) break;
 		} else {
-			// Arquivo cresceu: pega um bloco livre e comeca zerado.
+			// Começa um bloco novo preenchido com zeros.
 			unsigned int lba = allocBlock(d);
 			if (lba == 0) break;
 			memset(block, 0, blockSize);
 			memcpy(block + pos, buf + written, chunk);
 
-			// Grava primeiro e so depois liga o bloco ao i-node.
-			// Se falhar, devolve o bloco ao bitmap.
+			// Escreve os dados antes de registrar o endereço no i-node.
 			if (writeBlock(d, lba, block) != 0) {
 				freeBlock(d, lba);
 				break;
@@ -842,16 +791,15 @@ int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
 			fileBlocks++;
 		}
 
-		// Avanca o cursor e o contador.
 		descriptor->offset += chunk;
 		written += chunk;
 	}
 
-	// Se o disco encheu no meio, o que ja foi gravado vale.
+	// Se faltar espaço no meio da escrita, devolve a contagem já gravada.
 	int result = -1;
 	if (written > 0) result = written;
 
-	// Se o cursor passou do fim, o arquivo cresceu: atualiza o tamanho.
+	// Uma escrita só altera o tamanho quando passa do fim anterior.
 	if (descriptor->offset > size) {
 		inodeSetFileSize(inode, descriptor->offset);
 		if (inodeSave(inode) != 0) result = -1;
@@ -862,61 +810,35 @@ int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
 	return result;
 }
 
-//Funcao para fechar um arquivo, a partir de um descritor de arquivo
-//existente. Retorna 0 caso bem sucedido, ou -1 caso contrario
+// Fecha o descritor para que sua posição possa ser usada de novo.
 int myFSClose (int fd) {
-	// Libera a posicao do descritor na tabela (0 se ok, -1 se invalido).
-	// Nao ha nada para salvar: o myFSWrite ja grava tudo na hora.
 	return releaseFD(fd, FILETYPE_REGULAR);
 }
 
-//Funcao para abertura de um diretorio, a partir do caminho
-//especificado em path, no disco indicado por d, no modo Read/Write,
-//criando o diretorio se nao existir. Retorna um descritor de arquivo,
-//em caso de sucesso. Retorna -1, caso contrario.
+// Operações riscadas no enunciado. A VFS ainda espera essas funções na tabela.
 int myFSOpenDir (Disk *d, const char *path) {
 	return -1;
 }
 
-//Funcao para a leitura de um diretorio, identificado por um descritor
-//de arquivo existente. Os dados lidos correspondem a uma entrada de
-//diretorio na posicao atual do cursor no diretorio. O nome da entrada
-//e' copiado para filename, como uma string terminada em \0 (max 255+1).
-//O numero do inode correspondente 'a entrada e' copiado para inumber.
-//Retorna 1 se uma entrada foi lida, 0 se fim de diretorio ou -1 caso
-//mal sucedido
 int myFSReadDir (int fd, char *filename, unsigned int *inumber) {
 	return -1;
 }
 
-//Funcao para adicionar uma entrada a um diretorio, identificado por um
-//descritor de arquivo existente. A nova entrada tera' o nome indicado
-//por filename e apontara' para o numero de i-node indicado por inumber.
-//Retorna 0 caso bem sucedido, ou -1 caso contrario.
 int myFSLink (int fd, const char *filename, unsigned int inumber) {
 	return -1;
 }
 
-//Funcao para remover uma entrada existente em um diretorio, 
-//identificado por um descritor de arquivo existente. A entrada e'
-//identificada pelo nome indicado em filename. Retorna 0 caso bem
-//sucedido, ou -1 caso contrario.
 int myFSUnlink (int fd, const char *filename) {
 	return -1;
 }
 
-//Funcao para fechar um diretorio, identificado por um descritor de
-//arquivo existente. Retorna 0 caso bem sucedido, ou -1 caso contrario.	
 int myFSCloseDir (int fd) {
 	return -1;
 }
 
-//Funcao para instalar seu sistema de arquivos no S.O., registrando-o junto
-//ao virtual FS (vfs). Retorna um identificador unico (slot), caso
-//o sistema de arquivos tenha sido registrado com sucesso.
-//Caso contrario, retorna -1
+// Registra as operações do MyFS com o ID 1. A VFS retorna 0 em caso de sucesso e -1 em caso de falha.
 int installMyFS (void) {
-    // A VFS guarda o ponteiro para a tabela durante a execucao do simulador.
+    // A tabela é estática porque a VFS guarda seu endereço durante a execução.
     static FSInfo myFSInfo = {
         .fsid = 1,
         .fsname = "MyFS",
