@@ -631,50 +631,77 @@ static int dirAddEntry(const char *name, unsigned int inumber) {
 	return result;
 }
 
-// Abre ou cria um arquivo na raiz. Retorna o descritor ou -1.
+// Desfaz a criacao de um arquivo que deu errado no meio do caminho:
+// limpa o i-node e devolve o bloco reservado ao bitmap.
+static void undoCreate(Disk *d, Inode *inode, unsigned int lba) {
+	inodeClear(inode);
+	freeBlock(d, lba);
+	free(inode);
+}
+
+// Abre o arquivo /nome da raiz, criando-o se nao existir.
+// Retorna o descritor ou -1.
 int myFSOpen (Disk *d, const char *path) {
+	// Confere o disco e o caminho.
 	if (d == NULL) return -1;
 	if (d != mountedFS.disk) return -1;
 	if (path == NULL) return -1;
 
-	// Os arquivos ficam na raiz e usam caminhos no formato /nome.
+	// So existe o diretorio raiz: o caminho tem que ser "/nome".
 	if (path[0] != '/') return -1;
 	const char *name = path + 1;
 
+	// O nome nao pode ser vazio, passar de 255 caracteres nem ter outra "/".
 	unsigned int length = strlen(name);
 	if (length == 0) return -1;
 	if (length > MAX_FILENAME_LENGTH) return -1;
 	if (strchr(name, '/') != NULL) return -1;
 
+	// Procura o nome no diretorio raiz.
 	unsigned int inumber = 0;
 	int found = dirFindEntry(name, &inumber);
 	if (found == -1) return -1;
+
+	// Ja existe: so entrega o descritor.
 	if (found == 1) return allocFD(d, inumber, FILETYPE_REGULAR);
 
+	// Nao existe: cria o arquivo. Pega um i-node livre.
 	Inode *inode = allocInode(d, FILETYPE_REGULAR);
 	if (inode == NULL) return -1;
 	inumber = inodeGetNumber(inode);
-	int fd = allocFD(d, inumber, FILETYPE_REGULAR);
-	unsigned int lba = fd < 0 ? 0 : reserveFirstBlock(d, inode);
 
-	// O arquivo já tem seu primeiro bloco quando a raiz procura espaço para o novo nome.
-	if (lba != 0) {
-		inodeSetRefCount(inode, 1);
-		if (inodeSave(inode) == 0 && dirAddEntry(name, inumber) == 0) {
-			free(inode);
-			return fd;
-		}
+	// Todo arquivo novo ja nasce com um bloco, mesmo vazio. Sem isso, o
+	// inodeFindFreeInode do professor acha que o i-node esta livre e pode
+	// usa-lo como extensao de outro arquivo (erro no inode.c).
+	unsigned int lba = reserveFirstBlock(d, inode);
+	if (lba == 0) {
+		inodeClear(inode);
+		free(inode);
+		return -1;
 	}
 
-	if (fd >= 0) releaseFD(fd, FILETYPE_REGULAR);
-	if (inodeClear(inode) == 0 && lba != 0) freeBlock(d, lba);
+	// Um nome vai apontar para o i-node: refCount = 1.
+	inodeSetRefCount(inode, 1);
+	if (inodeSave(inode) != 0) {
+		undoCreate(d, inode, lba);
+		return -1;
+	}
+
+	// Coloca o nome na raiz.
+	if (dirAddEntry(name, inumber) != 0) {
+		undoCreate(d, inode, lba);
+		return -1;
+	}
 	free(inode);
-	return -1;
+
+	// Entrega o descritor, com o cursor no inicio do arquivo.
+	return allocFD(d, inumber, FILETYPE_REGULAR);
 }
-	
-// Lê a partir do cursor e retorna quantos bytes foram lidos.
-// Retorna 0 no fim do arquivo ou -1 se a leitura falhar antes de copiar dados.
+
+// Le ate nbytes a partir do cursor. Retorna quantos bytes leu,
+// 0 no fim do arquivo ou -1 se der erro.
 int myFSRead (int fd, char *buf, unsigned int nbytes) {
+	// Confere o descritor e os parametros.
 	MyFSDescriptor *descriptor = getFD(fd, FILETYPE_REGULAR);
 	if (descriptor == NULL) return -1;
 	if (buf == NULL) return -1;
@@ -683,40 +710,48 @@ int myFSRead (int fd, char *buf, unsigned int nbytes) {
 	Disk *d = descriptor->disk;
 	unsigned int blockSize = mountedFS.superblock.blockSize;
 
+	// Carrega o i-node do arquivo.
 	Inode *inode = inodeLoad(descriptor->inumber, d);
 	if (inode == NULL) return -1;
 
+	// Cursor no fim do arquivo: nao ha mais nada para ler.
 	unsigned int size = inodeGetFileSize(inode);
 	if (descriptor->offset >= size) {
 		free(inode);
 		return 0;
 	}
 
-	// Limita a leitura aos bytes que faltam até o fim do arquivo.
+	// Nao da para ler alem do fim: corta o pedido para o que sobra.
+	// Ex.: arquivo de 10 bytes, cursor 8, pediu 4 -> le so 2.
 	unsigned int remaining = size - descriptor->offset;
 	if (nbytes > remaining) nbytes = remaining;
 
-	// Usa um buffer de um bloco e copia apenas o trecho solicitado.
+	// Memoria para um bloco: o disco so le blocos inteiros.
 	unsigned char *block = malloc(blockSize);
 	if (block == NULL) {
 		free(inode);
 		return -1;
 	}
 
+	// Le um pedaco por bloco ate acabar.
 	unsigned int bytesRead = 0;
 	while (bytesRead < nbytes) {
-		// A divisão indica o bloco e o resto indica a posição dentro dele.
+		// Qual bloco do arquivo e qual byte dentro dele.
+		// Ex.: blocos de 512, cursor 700 -> bloco 1, byte 188.
 		unsigned int blockNum = descriptor->offset / blockSize;
 		unsigned int pos = descriptor->offset % blockSize;
 
+		// Quanto ler deste bloco.
 		unsigned int chunk = blockSize - pos;
 		if (chunk > nbytes - bytesRead) chunk = nbytes - bytesRead;
 
-		// Lê o bloco e copia apenas os bytes deste trecho.
+		// Le o bloco inteiro e copia so o trecho pedido para buf.
+		// O bloco sempre existe, porque nunca lemos alem do tamanho.
 		unsigned int lba = inodeGetBlockAddr(inode, blockNum);
 		if (readBlock(d, lba, block) != 0) break;
 		memcpy(buf + bytesRead, block + pos, chunk);
 
+		// Avanca o cursor e o contador.
 		descriptor->offset += chunk;
 		bytesRead += chunk;
 	}
@@ -724,13 +759,15 @@ int myFSRead (int fd, char *buf, unsigned int nbytes) {
 	free(block);
 	free(inode);
 
-	// Se houver falha após uma leitura parcial, devolve a contagem já lida.
+	// Se a leitura falhou no meio, o que ja foi lido vale.
 	if (bytesRead == 0) return -1;
 	return bytesRead;
 }
 
-// Escreve a partir do cursor e retorna quantos bytes foram gravados, ou -1 em caso de falha.
+// Escreve nbytes a partir do cursor. Retorna quantos bytes escreveu
+// ou -1 se der erro.
 int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
+	// Confere o descritor e os parametros.
 	MyFSDescriptor *descriptor = getFD(fd, FILETYPE_REGULAR);
 	if (descriptor == NULL) return -1;
 	if (buf == NULL) return -1;
@@ -739,51 +776,62 @@ int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
 	Disk *d = descriptor->disk;
 	unsigned int blockSize = mountedFS.superblock.blockSize;
 
+	// Carrega o i-node do arquivo.
 	Inode *inode = inodeLoad(descriptor->inumber, d);
 	if (inode == NULL) return -1;
 
-	// Usa um buffer de um bloco para preservar os bytes fora de uma escrita parcial.
+	// Memoria para um bloco: o disco so le e grava blocos inteiros.
 	unsigned char *block = malloc(blockSize);
 	if (block == NULL) {
 		free(inode);
 		return -1;
 	}
 
-	// O tamanho do arquivo indica quantos blocos já existem. Assim, a busca
-	// de endereços evita consultar uma extensão que ainda não foi criada.
+	// Quantos blocos o arquivo ja tem (divisao arredondando para cima).
+	// Contamos pelo tamanho porque o inodeGetBlockAddr trava se pedirmos
+	// um bloco que nao existe a partir do 9o (erro no inode.c).
 	unsigned int size = inodeGetFileSize(inode);
 	unsigned int fileBlocks = size / blockSize;
 	if (size % blockSize != 0) fileBlocks++;
-	// Um arquivo vazio pode já ter o primeiro bloco reservado.
-	if (size == 0 && inodeGetBlockAddr(inode, 0) != 0) fileBlocks = 1;
 
+	// Arquivo novo ja nasce com 1 bloco reservado (ver myFSOpen),
+	// entao mesmo com tamanho 0 ele pode ter o bloco 0.
+	if (fileBlocks == 0 && inodeGetBlockAddr(inode, 0) != 0) fileBlocks = 1;
+
+	// Escreve um pedaco por bloco ate acabar.
 	unsigned int written = 0;
 	while (written < nbytes) {
-		// A divisão indica o bloco e o resto indica a posição dentro dele.
+		// Qual bloco do arquivo e qual byte dentro dele.
+		// Ex.: blocos de 512, cursor 700 -> bloco 1, byte 188.
 		unsigned int blockNum = descriptor->offset / blockSize;
 		unsigned int pos = descriptor->offset % blockSize;
 
+		// Quanto cabe neste bloco.
 		unsigned int chunk = blockSize - pos;
 		if (chunk > nbytes - written) chunk = nbytes - written;
 
 		if (blockNum < fileBlocks) {
-			// Preserva os bytes que ficam fora do trecho sobrescrito.
+			// Bloco ja existe: le, troca so o trecho e grava de volta.
 			unsigned int lba = inodeGetBlockAddr(inode, blockNum);
 			if (readBlock(d, lba, block) != 0) break;
 			memcpy(block + pos, buf + written, chunk);
 			if (writeBlock(d, lba, block) != 0) break;
 		} else {
-			// Começa um bloco novo preenchido com zeros.
+			// Arquivo cresceu: pega um bloco livre e comeca zerado.
 			unsigned int lba = allocBlock(d);
 			if (lba == 0) break;
 			memset(block, 0, blockSize);
 			memcpy(block + pos, buf + written, chunk);
 
-			// Escreve os dados antes de registrar o endereço no i-node.
+			// Grava primeiro. Se falhar, devolve o bloco ao bitmap.
 			if (writeBlock(d, lba, block) != 0) {
 				freeBlock(d, lba);
 				break;
 			}
+
+			// Liga o bloco ao i-node. O appendBlock usa o inodeAddBlock do
+			// professor, mas antes protege arquivos vazios antigos do erro
+			// do inodeFindFreeInode.
 			if (appendBlock(d, inode, blockNum, lba) != 0) {
 				freeBlock(d, lba);
 				break;
@@ -791,15 +839,16 @@ int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
 			fileBlocks++;
 		}
 
+		// Avanca o cursor e o contador.
 		descriptor->offset += chunk;
 		written += chunk;
 	}
 
-	// Se faltar espaço no meio da escrita, devolve a contagem já gravada.
+	// Se o disco encheu no meio, o que ja foi gravado vale.
 	int result = -1;
 	if (written > 0) result = written;
 
-	// Uma escrita só altera o tamanho quando passa do fim anterior.
+	// Se o cursor passou do fim, o arquivo cresceu: atualiza o tamanho.
 	if (descriptor->offset > size) {
 		inodeSetFileSize(inode, descriptor->offset);
 		if (inodeSave(inode) != 0) result = -1;
@@ -810,8 +859,10 @@ int myFSWrite (int fd, const char *buf, unsigned int nbytes) {
 	return result;
 }
 
-// Fecha o descritor para que sua posição possa ser usada de novo.
+// Fecha o arquivo: libera a posicao do descritor na tabela.
+// Retorna 0 se ok ou -1 se o descritor for invalido.
 int myFSClose (int fd) {
+	// Nao ha nada para salvar: o myFSWrite ja grava tudo na hora.
 	return releaseFD(fd, FILETYPE_REGULAR);
 }
 
